@@ -1,0 +1,178 @@
+{
+  "name": "RevAudit Community Edition: CRM & Billing Reconciliation",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "0 2 * * *"
+            }
+          ]
+        }
+      },
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.3,
+      "position": [-1312, 32],
+      "id": "8c4528a1-1d0f-4507-81a2-29a2f14a0ef8",
+      "name": "Node#1 : Daily Scheduler"
+    },
+    {
+      "parameters": {
+        "url": "https://api.stripe.com/v1/subscriptions",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": true,
+        "queryParameters": {
+          "parameters": [
+            { "name": "status", "value": "active" },
+            { "name": "expand[]", "value": "data.customer" },
+            { "name": "limit", "value": "100" }
+          ]
+        },
+        "options": {
+          "pagination": {
+            "pagination": {
+              "parameters": {
+                "parameters": [
+                  {
+                    "name": "starting_after",
+                    "value": "={{ $response.body.data.slice(-1)[0]?.id }}"
+                  }
+                ]
+              },
+              "paginationCompleteWhen": "other",
+              "completeExpression": "={{ !$response.body.has_more }}",
+              "requestInterval": 250
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.4,
+      "position": [-800, -288],
+      "id": "e4246ee5-a38a-443c-94fa-29c9d576fa9f",
+      "name": "Node#2 : Stripe HTTP Request"
+    },
+    {
+      "parameters": {
+        "fieldToSplitOut": "data",
+        "options": {}
+      },
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [-448, -288],
+      "id": "16b3a019-fd56-405b-9678-a4ac8c7ff536",
+      "name": "Node#3 : Split Out Stripe Data"
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "resource": "company",
+        "operation": "getAll",
+        "returnAll": true,
+        "options": {
+          "includeMergeAudits": false,
+          "propertiesCollection": {
+            "propertiesValues": {
+              "properties": "={{ [\"name\", \"domain\", \"stripe_customer_id\", \"allocated_seats\", \"discount_end_date\"] }}",
+              "propertyMode": "valueOnly"
+            }
+          }
+        }
+      },
+      "type": "n8n-nodes-base.hubspot",
+      "typeVersion": 2.2,
+      "position": [-768, 304],
+      "id": "4dc528b1-b5f6-4f95-a1cc-3359a8e422a8",
+      "name": "Node#4 : HubSpot CRM Fetch"
+    },
+    {
+      "parameters": {},
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3.2,
+      "position": [112, 192],
+      "id": "94657894-27d6-4e31-8711-549dcc046a68",
+      "name": "Node#4.5 : Traffic Light Sync"
+    },
+    {
+      "parameters": {
+        "jsCode": "const stripeData = $('Node#3 : Split Out Stripe Data').all();\nconst hubspotData = $('Node#4 : HubSpot CRM Fetch').all();\n\nconst matchedAccounts = [];\nconst orphanedAccounts = [];\nconst freemailDomains = ['gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'aol.com'];\n\nfunction safeString(val) {\n    if (val === null || val === undefined || val === '') return null;\n    if (typeof val === 'object' && val !== null) {\n        if (val.value !== undefined) return String(val.value);\n        return null;\n    }\n    return String(val);\n}\n\nfunction extractDomain(email) {\n  if (!email) return null;\n  const domain = String(email).split('@')[1]?.toLowerCase();\n  return freemailDomains.includes(domain) ? null : domain;\n}\n\nfunction sanitizeName(name) {\n  if (!name) return \"\";\n  return String(name).toLowerCase().replace(/inc\\.|llc|ltd|corp\\.|corporation/g, '').replace(/[^a-z0-9]/g, '');\n}\n\nfunction levenshtein(a, b) {\n  if (a.length === 0) return b.length; \n  if (b.length === 0) return a.length; \n  let matrix = [];\n  for (let i = 0; i <= b.length; i++) matrix[i] = [i];\n  for (let j = 0; j <= a.length; j++) matrix[0][j] = j;\n  for (let i = 1; i <= b.length; i++) {\n    for (let j = 1; j <= a.length; j++) {\n      if (b.charAt(i-1) == a.charAt(j-1)) {\n        matrix[i][j] = matrix[i-1][j-1];\n      } else {\n        matrix[i][j] = Math.min(matrix[i-1][j-1] + 1, Math.min(matrix[i][j-1] + 1, matrix[i-1][j] + 1));\n      }\n    }\n  }\n  return matrix[b.length][a.length];\n}\n\nconst stripeById = new Map();\nconst stripeByDomain = new Map();\nconst stripeByName = [];\n\nfor (const item of stripeData) {\n    const customer = item.json.customer || {};\n    const id = customer.id;\n    const email = customer.email;\n    const name = customer.name;\n    \n    const structuredData = {\n        stripe_customer_id: id,\n        stripe_email: email,\n        stripe_name: name\n    };\n    \n    if (id) stripeById.set(id, structuredData);\n    if (email) {\n        const domain = extractDomain(email);\n        if (domain) stripeByDomain.set(domain, structuredData);\n    }\n    if (name) {\n        stripeByName.push({ sanName: sanitizeName(name), structuredData });\n    }\n}\n\nfor (const item of hubspotData) {\n    const hs = item.json;\n    const properties = hs.properties || hs; \n    \n    const hsStripeId = safeString(properties['stripe_customer_id']);\n    const hsDomain = safeString(properties['domain']);\n    const hsName = safeString(properties['name']);\n    \n    const hsData = {\n        hubspot_name: hsName,\n        hubspot_domain: hsDomain\n    };\n    \n    let match = null;\n    let matchTier = null;\n\n    if (hsStripeId && stripeById.has(hsStripeId)) {\n        match = stripeById.get(hsStripeId);\n        matchTier = \"Tier 0 (Hard Link)\";\n    } else if (hsDomain && stripeByDomain.has(hsDomain.toLowerCase())) {\n        match = stripeByDomain.get(hsDomain.toLowerCase());\n        matchTier = \"Tier 1 (Domain Match)\";\n    } else if (hsName) {\n        const sanHsName = sanitizeName(hsName);\n        if (sanHsName.length > 3) {\n            let bestDistance = Infinity;\n            let bestCandidate = null;\n            for (const stripeRec of stripeByName) {\n                if (stripeRec.sanName.length > 3) {\n                    const dist = levenshtein(sanHsName, stripeRec.sanName);\n                    if (dist <= 2 && dist < bestDistance) {\n                        bestDistance = dist;\n                        bestCandidate = stripeRec.structuredData;\n                    }\n                }\n            }\n            if (bestCandidate) {\n                match = bestCandidate;\n                matchTier = \"Tier 2 (Fuzzy Match)\";\n            }\n        }\n    }\n\n    if (match) {\n        matchedAccounts.push({\n            json: {\n                status: \"Matched\",\n                match_tier: matchTier,\n                hubspot: hsData,\n                stripe: match\n            }\n        });\n    } else {\n        orphanedAccounts.push({\n            json: {\n                status: \"Orphan\",\n                hubspot_name: hsName,\n                hubspot_domain: hsDomain\n            }\n        });\n    }\n}\n\nreturn matchedAccounts.concat(orphanedAccounts);"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [432, 192],
+      "id": "5287bb6a-ba39-457a-b305-c37bcbff053a",
+      "name": "Node#5 : Triangulation Matrix"
+    },
+    {
+      "parameters": {
+        "jsCode": "const allAccounts = $input.all();\nconst orphans = allAccounts.filter(item => item.json.status === \"Orphan\");\nconst matched = allAccounts.filter(item => item.json.status === \"Matched\");\n\nif (orphans.length === 0) {\n    return [{ json: { summary_report: \"<h3 style='color: green;'>✅ Audit complete. Zero orphans detected today.</h3>\" } }];\n}\n\nlet html = `\n<div style=\"font-family: Arial, sans-serif; color: #333;\">\n    <h2 style=\"color: #d73a49;\">🚨 Community Edition: Orphaned Accounts Audit</h2>\n    <p><strong>Total Checked:</strong> ${allAccounts.length} | <strong>Matched:</strong> ${matched.length} | <strong>Orphans:</strong> ${orphans.length}</p>\n    <table style=\"width: 100%; border-collapse: collapse; font-size: 14px;\">\n        <tr style=\"background-color: #f6f8fa; text-align: left;\">\n            <th style=\"padding: 10px; border-bottom: 2px solid #ddd;\">CRM Company</th>\n            <th style=\"padding: 10px; border-bottom: 2px solid #ddd;\">Domain</th>\n        </tr>\n`;\n\nfor (const orphan of orphans) {\n    html += `\n        <tr>\n            <td style=\"padding: 10px; border-bottom: 1px solid #ddd;\"><strong>${orphan.json.hubspot_name || 'N/A'}</strong></td>\n            <td style=\"padding: 10px; border-bottom: 1px solid #ddd;\">${orphan.json.hubspot_domain || 'N/A'}</td>\n        </tr>\n    `;\n}\n\nhtml += `</table></div>`;\n\nreturn [{ json: { summary_report: html, orphan_count: orphans.length } }];"
+      },
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [720, 192],
+      "id": "ce51ab4c-d472-41fe-89cf-092f63ac64eb",
+      "name": "Node#6 : Basic Report Compiler"
+    },
+    {
+      "parameters": {
+        "fromEmail": "hello@yourcompany.com",
+        "toEmail": "admin@yourcompany.com",
+        "subject": "ACTION REQUIRED: Revenue Audit Summary (Lite)",
+        "html": "={{ $json.summary_report }}"
+      },
+      "type": "n8n-nodes-base.emailSend",
+      "typeVersion": 2.1,
+      "position": [1008, 192],
+      "id": "cddb828f-7fea-4963-851e-cdb0a6fb52dc",
+      "name": "Node#7 : Email Dispatch"
+    },
+    {
+      "parameters": {
+        "content": "# 🚀 RevAudit Community Edition\n**Version:** 1.0-Lite | **Execution:** Daily @ 00:00 UTC\n---\n### Operational Overview\nAutonomous cross-platform financial reconciliation pipeline syncing **HubSpot CRM** entities against **Stripe** subscription engines.\n* **Tier 1 & Tier 2:** Deterministic domain parity & fuzzy string triangulation.\n* **Reporting:** Basic HTML Orphan Summaries.\n\n*Looking for Tier 3 AI Forensic Entity Resolution & Google Sheets Audit Logging? Check out the **Enterprise Edition**.*",
+        "height": 272,
+        "width": 624,
+        "color": 6
+      },
+      "type": "n8n-nodes-base.stickyNote",
+      "position": [-1312, -288],
+      "typeVersion": 1,
+      "id": "6bdd6e6a-ceb0-4f87-ae7a-c43c9a056f4e",
+      "name": "Sticky Note - Banner"
+    }
+  ],
+  "connections": {
+    "Node#2 : Stripe HTTP Request": {
+      "main": [[{"node": "Node#3 : Split Out Stripe Data", "type": "main", "index": 0}]]
+    },
+    "Node#3 : Split Out Stripe Data": {
+      "main": [[{"node": "Node#4.5 : Traffic Light Sync", "type": "main", "index": 0}]]
+    },
+    "Node#4 : HubSpot CRM Fetch": {
+      "main": [[{"node": "Node#4.5 : Traffic Light Sync", "type": "main", "index": 1}]]
+    },
+    "Node#1 : Daily Scheduler": {
+      "main": [
+        [
+          {"node": "Node#2 : Stripe HTTP Request", "type": "main", "index": 0},
+          {"node": "Node#4 : HubSpot CRM Fetch", "type": "main", "index": 0}
+        ]
+      ]
+    },
+    "Node#4.5 : Traffic Light Sync": {
+      "main": [[{"node": "Node#5 : Triangulation Matrix", "type": "main", "index": 0}]]
+    },
+    "Node#5 : Triangulation Matrix": {
+      "main": [[{"node": "Node#6 : Basic Report Compiler", "type": "main", "index": 0}]]
+    },
+    "Node#6 : Basic Report Compiler": {
+      "main": [[{"node": "Node#7 : Email Dispatch", "type": "main", "index": 0}]]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  }
+}
